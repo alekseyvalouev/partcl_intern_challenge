@@ -94,9 +94,10 @@ def run_placement_test(
         pin_features,
         edge_list,
         verbose=False,  # Suppress per-epoch output
-        #plot_prefix="placement_results/result_%s_EPOCH_" % str(test_id)
-        plot_prefix=None
+        plot_prefix="placement_results/result_%s_EPOCH_" % str(test_id),
+        log_interval=1000,
     )
+    
     elapsed_time = time.time() - start_time
 
     # Calculate final metrics using shared implementation

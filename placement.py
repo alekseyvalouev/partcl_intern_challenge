@@ -305,7 +305,7 @@ def wirelength_attraction_loss(cell_features, pin_features, edge_list):
     return total_wirelength / edge_list.shape[0]  # Normalize by number of edges
 
 import math
-def overlap_repulsion_loss(cell_features, pin_features, edge_list):
+def overlap_repulsion_loss(cell_features, pin_features, edge_list, epoch, max_epochs):
     """Calculate loss to prevent cell overlaps.
 
     This is the main challenge. You need to implement a differentiable loss function
@@ -367,7 +367,10 @@ def overlap_repulsion_loss(cell_features, pin_features, edge_list):
     # Potentially tune this based on the number of cells. The more cells there are the more aggresively we want to push them apart.
     # Margin is used to push cells apart more / less aggresively. (minimum 0)
     # Try Log10(N)
-    margin = torch.tensor(1.2 * math.log10(N), requires_grad=True)
+    #margin = torch.tensor(1.2 * math.log10(N), requires_grad=True)
+    margin = torch.tensor(1.0 * math.sqrt(epoch / max_epochs), requires_grad=True)
+    #margin = torch.tensor(0., requires_grad=True)
+    # margin = torch.tensor(1., requires_grad=True)
     # Let x_distance = (w1 + w2) / 2 - |x1 - x2| 
     # Consider that x-overlap occurs when x_distance > 0
     # This means that any negative distance indicates that two cells are -x_distance apart.
@@ -380,7 +383,19 @@ def overlap_repulsion_loss(cell_features, pin_features, edge_list):
     # For the final loss calculation I chose to square each individual overlap total to punish larger overlaps much more than smaller ones. Although this does have the consequence that overlaps < 1 are made even smaller, this seems to work better. 
     # We also normalize by calculating the total number of pairs. 
     # TODO: Check implications more robustly. 
-    return torch.sum(torch.square(overlap_total)) / ((N - 1) * N / 2)
+    return torch.sum(torch.square(overlap_total + torch.tensor(1., requires_grad=True)) - torch.tensor(1., requires_grad=True)) / ((N - 1) * N / 2)
+    # return torch.sum(overlap_total) / ((N - 1) * N / 2.)
+
+def min_area_loss(cell_features):
+    left = torch.min(cell_features[:, 2] - cell_features[:, 4] / 2.)
+    bottom = torch.min(cell_features[:, 3] - cell_features[:, 5] / 2.)
+
+    right = torch.max(cell_features[:, 2] + cell_features[:, 4] / 2.)
+    top = torch.max(cell_features[:, 3] + cell_features[:, 5] / 2.)
+
+    total_area = torch.sum(cell_features[:, 0])
+
+    return (right - left) * (top - bottom) / total_area#, torch.tensor(1., requires_grad=True))
 
 def calculate_real_overlap(cell_features):
     """Calculate how much cells actually overlap.
@@ -510,7 +525,8 @@ def train_placement(
     num_epochs=1000,
     lr=0.5,
     lambda_wirelength=1.0,
-    lambda_overlap=100.0,
+    lambda_overlap=50.0,
+    lambda_wirelength_decay_rate=1.0,
     verbose=True,
     log_interval=100,
     plot_prefix="placement_results/result_epoch_"
@@ -554,7 +570,8 @@ def train_placement(
     past_layouts = {}
 
     # Cosine Annealing tends to work best. Minimum value of 0.05 obtained through experimentation. 
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=0.05)
+    # scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs, eta_min=0.05)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=700, eta_min=0.15)
 
     # Track loss history
     loss_history = {
@@ -562,6 +579,18 @@ def train_placement(
         "wirelength_loss": [],
         "overlap_loss": [],
     }
+
+    # Calculate Wirelength Lower Bound (Loss more accurately mirrors what is going on)
+    wl_lower_bound = 0
+    with torch.no_grad():
+        for pin in pin_features:
+            cell_id = pin[0].long()
+            curr_cell = cell_features[cell_id]
+            # cell id, pin x, pin y
+            x_dist = (curr_cell[4] - pin[1]) / 2.
+            y_dist = (curr_cell[5] - pin[2]) / 2.
+            wl_lower_bound += (x_dist + y_dist)
+        wl_lower_bound = wl_lower_bound / float(len(pin_features))
 
     # Training loop
     for epoch in range(num_epochs):
@@ -576,8 +605,9 @@ def train_placement(
             cell_features_current, pin_features, edge_list
         )
         overlap_loss = overlap_repulsion_loss(
-            cell_features_current, pin_features, edge_list
+            cell_features_current, pin_features, edge_list, epoch=epoch, max_epochs=num_epochs
         )
+        area_loss = min_area_loss(cell_features_current)
 
         # We calculate how much the cells ACTUALLY overlap (not based on the loss)
         overlap_amount = calculate_real_overlap(cell_features)
@@ -588,19 +618,21 @@ def train_placement(
                 saved = (cell_features_current[:, 2:4].clone().detach(), wl_loss)
 
         # Combined loss
-        total_loss = lambda_wirelength * wl_loss + lambda_overlap * overlap_loss
+        total_loss = lambda_wirelength * (wl_loss - wl_lower_bound) + lambda_overlap * overlap_loss# + area_loss * 10.
 
         # Backward pass
         total_loss.backward()
 
         # Gradient clipping to prevent extreme updates
-        torch.nn.utils.clip_grad_norm_([cell_positions], max_norm=1.0)
+        torch.nn.utils.clip_grad_norm_([cell_positions], max_norm=10.0)
 
         # Update positions
         optimizer.step()
         
         # Update LR
         scheduler.step()
+
+        lambda_wirelength /= lambda_wirelength_decay_rate
 
         # Record losses
         loss_history["total_loss"].append(total_loss.item())
